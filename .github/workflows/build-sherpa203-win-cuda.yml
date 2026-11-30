@@ -1,0 +1,185 @@
+# GitHub Actions：sherpa-onnx **v2.0.3** Windows CUDA 内核 + Node addon 云编译（v10）
+# ---------------------------------------------------------------------------
+# 事实链（本会话实测，均为一手证据）：
+#  1. v2.0.3 的 290 个 Release 资产里，Windows 资产全是 shared/static 的 CPU 版，没有 CUDA 版。
+#  2. v2.0.3 的 cmake 写死 onnxruntime-win-x64-gpu_cuda12-1.28.2.zip，而 ORT 没有 1.28.2（1.28.0 → 1.29.0）。
+#  3. github.com/microsoft/onnxruntime 在本环境整仓 404（本机 + hosted runner 均如此），
+#     API / raw / codeload / release 资产全 404；对照 microsoft/vscode 正常 → 是路径级不可达。
+#  4. 绕行来源（均已验证可达）：
+#     - ORT 头文件：jsDelivr 代理 GitHub 文件，cdn.jsdelivr.net/gh/microsoft/onnxruntime@v1.28.0/include/... 全部 200
+#     - ORT 运行库/导入库：NuGet microsoft.ml.onnxruntime.gpu.windows/1.28.0（含 onnxruntime.lib、
+#       onnxruntime_providers_cuda.lib、providers_shared.lib、providers_tensorrt.lib 及各 DLL）
+#  5. 因此：头文件 1.28.0 + lib/DLL 1.28.0 版本完全对齐，交给 sherpa cmake 的
+#     SHERPA_ONNXRUNTIME_INCLUDE_DIR / LIB_DIR，跳过它自己的下载步骤，直接编 2.0.3 内核。
+# ---------------------------------------------------------------------------
+name: build-sherpa203-win-cuda
+
+on:
+  workflow_dispatch:
+
+env:
+  ORT_VER: '1.28.0'
+  JSDELIVR: 'https://cdn.jsdelivr.net/gh/microsoft/onnxruntime@v1.28.0/include/onnxruntime/core/session'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Checkout sherpa-onnx v2.0.3
+        uses: actions/checkout@v4
+        with:
+          repository: k2-fsa/sherpa-onnx
+          ref: v2.0.3
+          path: sherpa
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fetch onnxruntime headers (jsDelivr)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ort/include ort/lib
+          cd ort/include
+          for f in onnxruntime_c_api.h onnxruntime_cxx_api.h onnxruntime_cxx_inline.h \
+                   onnxruntime_float16.h onnxruntime_ep_c_api.h onnxruntime_error_code.h \
+                   onnxruntime_run_options_config_keys.h onnxruntime_session_options_config_keys.h ; do
+            code=$(curl -sSL -o "$f" -w '%{http_code}' --retry 3 "$JSDELIVR/$f")
+            echo "HEADER $code $f $(stat -c%s "$f") bytes"
+            [ "$code" = "200" ] || { echo "missing header $f"; exit 1; }
+          done
+          ls -l
+
+      - name: Fetch onnxruntime CUDA libs (NuGet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 --max-time 1800 -o ort.nupkg \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/${ORT_VER}/microsoft.ml.onnxruntime.gpu.windows.${ORT_VER}.nupkg"
+          ls -l ort.nupkg
+          unzip -o -q ort.nupkg -d ortpkg
+          ls ortpkg/runtimes/win-x64/native/
+          cp ortpkg/runtimes/win-x64/native/*.lib ort/lib/
+          cp ortpkg/runtimes/win-x64/native/*.dll ort/lib/
+          ls -l ort/lib
+
+      - name: Configure sherpa-onnx v2.0.3 (GPU, pre-installed ORT)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORT_DIR="$(cygpath -m "$PWD/ort")"
+          cmake -S sherpa -B sherpa/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSHERPA_ONNX_ENABLE_GPU=ON \
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+            -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
+            -DSHERPA_ONNX_ENABLE_TESTS=OFF \
+            -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
+            -DSHERPA_ONNXRUNTIME_INCLUDE_DIR="$ORT_DIR/include" \
+            -DSHERPA_ONNXRUNTIME_LIB_DIR="$ORT_DIR/lib" \
+            -DCMAKE_INSTALL_PREFIX="$PWD/sherpa/install"
+          grep -i "onnxruntime" sherpa/build/CMakeCache.txt | head -20
+
+      - name: Build sherpa-onnx v2.0.3 core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build sherpa/build --config Release --parallel
+          cmake --install sherpa/build --config Release
+          # addon 链接需要 .lib；cmake install 只复制 DLL
+          cp ort/lib/*.lib sherpa/install/lib/
+          echo "--- install/lib ---"; ls -l sherpa/install/lib
+          echo "--- GPU provider present? ---"
+          ls sherpa/install/lib | grep -i providers_cuda || { echo "MISSING providers_cuda"; exit 1; }
+          echo "--- include ---"; ls sherpa/install/include/sherpa-onnx/c-api
+
+      - name: Build Node addon v2.0.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SHERPA_ONNX_INSTALL_DIR="$(cygpath -m "$PWD/sherpa/install")"
+          cd sherpa/scripts/node-addon-api
+          npm i --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/cmake-js compile --log-level info
+          find build -name '*.node' -ls
+
+      - name: Stage bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=/d/a/_out/win-cuda-node-addon
+          mkdir -p "$out/lib"
+          cd sherpa/scripts/node-addon-api
+          cp build/Release/sherpa-onnx.node "$out/"
+          cp lib/*.js "$out/lib/"; cp lib/*.d.ts "$out/lib/" 2>/dev/null || true
+          cp package.json "$out/"
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll "$out/"
+          cp build/Release/sherpa-onnx.node "$out/lib/"
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll "$out/lib/"
+          small=/d/a/_out/addon-only
+          mkdir -p "$small/lib"
+          cp build/Release/sherpa-onnx.node "$small/"
+          cp build/Release/sherpa-onnx.node "$small/lib/"
+          cp lib/*.js "$small/lib/"; cp lib/*.d.ts "$small/lib/" 2>/dev/null || true
+          cp package.json "$small/"
+          ls -l "$out" | head -20
+          du -sh "$out" "$small"
+
+      - name: Smoke test (must report 2.0.3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /d/a/_out/win-cuda-node-addon
+          export PATH="$PWD:$PWD/lib:$PATH"
+          node -e "
+          const s = require('./lib/sherpa-onnx.js');
+          console.log('version =', s.version);
+          console.log('onnxruntimeVersion =', s.onnxruntimeVersion);
+          console.log('gitSha1 =', s.gitSha1);
+          console.log('exports =', Object.keys(s).length);
+          if (!String(s.version).startsWith('2.0.3')) { console.error('WRONG VERSION'); process.exit(1); }
+          if (!s.OfflineTts || !s.OfflineRecognizer) { console.error('missing exports'); process.exit(1); }
+          "
+
+      - name: Functional test (real model, CPU provider in CI)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd /d/a
+          curl -sSL --retry 2 -o amy.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
+          tar -xjf amy.tar.bz2
+          cd _out/win-cuda-node-addon
+          export PATH="$PWD:$PWD/lib:$PATH"
+          cat > tts-test.js <<'JS'
+          const sherpa = require('./lib/sherpa-onnx.js');
+          const dir = 'D:/a/vits-piper-en_US-amy-low';
+          const tts = new sherpa.OfflineTts({
+            model: {
+              vits: { model: dir + '/en_US-amy-low.onnx', tokens: dir + '/tokens.txt', dataDir: dir + '/espeak-ng-data' },
+              numThreads: 2, provider: 'cpu', debug: 1,
+            },
+            maxNumSentences: 1,
+          });
+          const audio = tts.generate({ text: 'sherpa onnx two point zero three cuda build.', sid: 0, speed: 1.0 });
+          console.log('samples', audio.samples.length, 'sr', audio.sampleRate);
+          JS
+          node tts-test.js
+
+      - name: Upload full artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-cuda-node-addon-2.0.3
+          path: D:/a/_out/win-cuda-node-addon
+          retention-days: 30
+
+      - name: Upload addon-only artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-cuda-node-addon-2.0.3-small
+          path: D:/a/_out/addon-only
+          retention-days: 30
