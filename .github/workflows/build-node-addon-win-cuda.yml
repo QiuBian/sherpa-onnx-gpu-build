@@ -1,7 +1,11 @@
-# GitHub Actions：Windows Node CUDA addon 云编译（草稿，待 Step 2 部署）
+# GitHub Actions：Windows Node CUDA addon 云编译
 # 用法：放入编译仓库的 .github/workflows/ 目录，手动 workflow_dispatch 触发。
-# 原理（已验证）：编译 CUDA 版不需要 GPU，只需要 GPU 版 onnxruntime 头文件/库；
-# CUDA/cuDNN 运行 DLL 用 pip nvidia-* wheel 收集（Step 1 已实测该方式有效）。
+# 已验证事实：
+#  - 编译 CUDA 版不需要 GPU / CUDA toolkit（官方 build-wheels-win-x64-cuda.yaml 即如此）
+#  - sherpa-onnx cmake 会自动下载 GPU 版 onnxruntime
+#    （onnxruntime-win-x64-gpu_cuda12-1.28.2.zip，URL_HASH 校验，见 cmake/onnxruntime-win-x64-gpu.cmake）
+#  - Node addon（scripts/node-addon-api）构建要求 SHERPA_ONNX_INSTALL_DIR 指向已安装的 sherpa-onnx
+#  - CUDA/cuDNN 运行 DLL 用 pip nvidia-* wheel 收集（Step 1 已实测该方式有效）
 name: build-node-addon-win-cuda
 
 on:
@@ -10,9 +14,6 @@ on:
       sherpa_ref:
         description: 'sherpa-onnx 的 tag/branch'
         default: 'v2.0.3'
-      onnxruntime_version:
-        description: 'GPU 版 onnxruntime 版本（与 sherpa CUDA 构建命名一致）'
-        default: '1.28.2'
 
 jobs:
   build:
@@ -31,34 +32,29 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Download GPU onnxruntime
-        shell: bash
-        run: |
-          cd sherpa
-          curl -SL -O https://github.com/microsoft/onnxruntime/releases/download/v${{ github.event.inputs.onnxruntime_version }}/onnxruntime-win-x64-gpu-${{ github.event.inputs.onnxruntime_version }}.zip
-          unzip -q onnxruntime-win-x64-gpu-${{ github.event.inputs.onnxruntime_version }}.zip
-          echo "SHERPA_ONNXRUNTIME_LIB_DIR=$PWD/onnxruntime-win-x64-gpu-${{ github.event.inputs.onnxruntime_version }}/lib" >> $GITHUB_ENV
-          echo "SHERPA_ONNXRUNTIME_INCLUDE_DIR=$PWD/onnxruntime-win-x64-gpu-${{ github.event.inputs.onnxruntime_version }}/include" >> $GITHUB_ENV
-
       - name: Build sherpa-onnx core (GPU)
         shell: bash
         run: |
           cd sherpa
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
             -DSHERPA_ONNX_ENABLE_GPU=ON \
-            -DSHERPA_ONNXRUNTIME_LIB_DIR="$SHERPA_ONNXRUNTIME_LIB_DIR" \
-            -DSHERPA_ONNXRUNTIME_INCLUDE_DIR="$SHERPA_ONNXRUNTIME_INCLUDE_DIR" \
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
             -DCMAKE_INSTALL_PREFIX=$PWD/install
-          cmake --build build --config Release
+          cmake --build build --config Release --parallel
           cmake --install build --config Release
-          echo "PKG_CONFIG_PATH=$PWD/install:$PKG_CONFIG_PATH" >> $GITHUB_ENV
+          # cmake 的 install 只复制 ORT 的 DLL，Node addon 链接还需要 onnxruntime.lib
+          ls build/_deps/onnxruntime-src/lib/ || true
+          cp build/_deps/onnxruntime-src/lib/onnxruntime.lib install/lib/
+          echo "SHERPA_ONNX_INSTALL_DIR=$PWD/install" >> $GITHUB_ENV
+          ls install/lib/
 
       - name: Build Node addon (cmake-js)
         shell: bash
         run: |
           cd sherpa/scripts/node-addon-api
-          npm i
+          npm i --ignore-scripts
           ./node_modules/.bin/cmake-js compile --log-level verbose
+          find build -name '*.node' -ls
 
       - name: Collect CUDA runtime DLLs (validated approach)
         shell: bash
@@ -78,12 +74,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist-gpu
-          # .node 产物（cmake-js 输出在 scripts/node-addon-api/build/Release/）
           find sherpa/scripts/node-addon-api -name 'sherpa-onnx*.node' -exec cp {} dist-gpu/ \;
-          cp sherpa/install/bin/*.dll dist-gpu/ 2>/dev/null || true
-          cp sherpa/install/lib/*.dll dist-gpu/ 2>/dev/null || true
-          cp "sherpa/onnxruntime-win-x64-gpu-${{ github.event.inputs.onnxruntime_version }}/lib/"*.dll dist-gpu/ 2>/dev/null || true
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll dist-gpu/
           ls -la dist-gpu
+          # 冒烟测试：addon 能否被 Node 装载（不含 CUDA 运行，仅验证链接完整）
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll sherpa/scripts/node-addon-api/build/Release/ 2>/dev/null || true
+          cd sherpa/scripts/node-addon-api
+          node -e "const m=require('./build/Release/sherpa-onnx.node'); console.log('addon loaded:', Object.keys(m).slice(0,8))"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
