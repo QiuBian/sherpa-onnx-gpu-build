@@ -120,6 +120,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # 跨步骤不保留 shell 变量，这里重新导出
+          export SHERPA_ONNX_INSTALL_DIR="$(cygpath -m "$PWD/sherpa/install")"
+          echo "INSTALL=$SHERPA_ONNX_INSTALL_DIR"
+          ls "$SHERPA_ONNX_INSTALL_DIR/lib"
           out=/d/a/_out/win-cuda-node-addon
           mkdir -p "$out/lib"
           cd sherpa/scripts/node-addon-api
