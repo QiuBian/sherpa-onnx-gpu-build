@@ -70,7 +70,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ORT_DIR="$(cygpath -m "$PWD/ort")"
+          # 注意：sherpa 的 cmake/onnxruntime.cmake 只读“环境变量”
+          #   $ENV{SHERPA_ONNXRUNTIME_INCLUDE_DIR} / $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}
+          # 用 -D 传是无效的（会落进 else 分支去 FetchContent 下载那个不存在的 1.28.2）。
+          export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$(cygpath -m "$PWD/ort/include")"
+          export SHERPA_ONNXRUNTIME_LIB_DIR="$(cygpath -m "$PWD/ort/lib")"
+          echo "INC=$SHERPA_ONNXRUNTIME_INCLUDE_DIR"
+          echo "LIB=$SHERPA_ONNXRUNTIME_LIB_DIR"
+          ls "$SHERPA_ONNXRUNTIME_LIB_DIR"
           cmake -S sherpa -B sherpa/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON \
@@ -79,15 +86,17 @@ jobs:
             -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
             -DSHERPA_ONNX_ENABLE_TESTS=OFF \
             -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
-            -DSHERPA_ONNXRUNTIME_INCLUDE_DIR="$ORT_DIR/include" \
-            -DSHERPA_ONNXRUNTIME_LIB_DIR="$ORT_DIR/lib" \
             -DCMAKE_INSTALL_PREFIX="$PWD/sherpa/install"
-          grep -i "onnxruntime" sherpa/build/CMakeCache.txt | head -20
+          # 必须能看到 “location_onnxruntime_header_dir / lib” 指向我们的目录
+          grep -i "location_onnxruntime" sherpa/build/CMakeCache.txt || true
 
       - name: Build sherpa-onnx v2.0.3 core
         shell: bash
         run: |
           set -euo pipefail
+          # install 阶段 cmake 会用这两个 env 变量 glob ORT 的 dll，必须继续可见
+          export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$(cygpath -m "$PWD/ort/include")"
+          export SHERPA_ONNXRUNTIME_LIB_DIR="$(cygpath -m "$PWD/ort/lib")"
           cmake --build sherpa/build --config Release --parallel
           cmake --install sherpa/build --config Release
           # addon 链接需要 .lib；cmake install 只复制 DLL
