@@ -79,6 +79,15 @@ jobs:
           cp build/Release/sherpa-onnx.node "$out/lib/"
           cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll "$out/lib/"
           ls -l "$out" "$out/lib" | head -40
+          # 小包：只含 addon 二进制 + JS 壳（DLL 可复用 SDK），便于快速取回
+          small=/d/a/_out/addon-only
+          mkdir -p "$small/lib"
+          cp build/Release/sherpa-onnx.node "$small/"
+          cp build/Release/sherpa-onnx.node "$small/lib/"
+          cp lib/*.js "$small/lib/"
+          cp lib/*.d.ts "$small/lib/" 2>/dev/null || true
+          cp package.json "$small/"
+          du -sh "$small"
 
       - name: Smoke test (load all exports, print versions)
         shell: bash
@@ -125,9 +134,16 @@ jobs:
           JS
           node tts-test.js
 
-      - name: Upload artifact
+      - name: Upload full artifact (addon + DLLs)
         uses: actions/upload-artifact@v4
         with:
           name: win-cuda-node-addon
           path: D:/a/_out/win-cuda-node-addon
+          retention-days: 30
+
+      - name: Upload small artifact (addon only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-cuda-node-addon-small
+          path: D:/a/_out/addon-only
           retention-days: 30
