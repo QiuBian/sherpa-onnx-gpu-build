@@ -129,5 +129,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: win-cuda-node-addon
-          path: /d/a/_out/win-cuda-node-addon
+          path: D:/a/_out/win-cuda-node-addon
           retention-days: 30
