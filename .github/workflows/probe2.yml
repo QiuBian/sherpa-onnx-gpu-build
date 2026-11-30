@@ -1,0 +1,38 @@
+name: probe2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    steps:
+      - name: List ORT release assets via API
+        shell: bash
+        env:
+          GH: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          echo "=== repo reachable? ==="
+          curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $GH" https://api.github.com/repos/microsoft/onnxruntime
+          echo "=== latest 30 release tags + win/gpu assets ==="
+          curl -s -H "Authorization: Bearer $GH" "https://api.github.com/repos/microsoft/onnxruntime/releases?per_page=30" -o rels.json
+          ls -l rels.json
+          python - <<'PY'
+          import json
+          d = json.load(open('rels.json', encoding='utf-8'))
+          if isinstance(d, dict):
+              print('API ERROR:', d.get('message'))
+          else:
+              for r in d:
+                  names = [a['name'] for a in r.get('assets', []) if 'win' in a['name'].lower() and 'gpu' in a['name'].lower()]
+                  print(r['tag_name'], 'assets=%d' % len(r.get('assets', [])), 'wingpu:', names[:6])
+          PY
+          echo "=== range-GET test (206/200 == exists) ==="
+          for u in \
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-gpu-1.24.4.zip" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.28.0/onnxruntime-win-x64-gpu_cuda12-1.28.0.zip" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-gpu-1.23.2.zip" ; do
+            code=$(curl -sL -o /dev/null -w '%{http_code}' -r 0-1024 --max-time 90 "$u")
+            echo "RANGE $code $u"
+          done
