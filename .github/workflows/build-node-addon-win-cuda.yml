@@ -1,11 +1,11 @@
-# GitHub Actions：Windows Node CUDA addon 云编译
-# 用法：放入编译仓库的 .github/workflows/ 目录，手动 workflow_dispatch 触发。
-# 已验证事实：
-#  - 编译 CUDA 版不需要 GPU / CUDA toolkit（官方 build-wheels-win-x64-cuda.yaml 即如此）
-#  - sherpa-onnx cmake 会自动下载 GPU 版 onnxruntime
-#    （onnxruntime-win-x64-gpu_cuda12-1.28.2.zip，URL_HASH 校验，见 cmake/onnxruntime-win-x64-gpu.cmake）
+# GitHub Actions：Windows Node CUDA addon 云编译（v3）
+# 关键事实（实测确认）：
+#  - microsoft/onnxruntime 的 GitHub release 不提供 Windows GPU zip（cmake 里的 URL 404），
+#    改用 NuGet 官方包 Microsoft.ML.OnnxRuntime.Gpu.Windows（含 headers + onnxruntime.lib + CUDA provider DLL）
+#  - sherpa-onnx cmake 支持 SHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE +
+#    SHERPA_ONNXRUNTIME_INCLUDE_DIR / SHERPA_ONNXRUNTIME_LIB_DIR（见 cmake/onnxruntime.cmake）
 #  - Node addon（scripts/node-addon-api）构建要求 SHERPA_ONNX_INSTALL_DIR 指向已安装的 sherpa-onnx
-#  - CUDA/cuDNN 运行 DLL 用 pip nvidia-* wheel 收集（Step 1 已实测该方式有效）
+#  - 编译不需要 GPU / CUDA toolkit；CUDA/cuDNN 运行 DLL 用 pip nvidia-* wheel 收集（Step 1 已实测有效）
 name: build-node-addon-win-cuda
 
 on:
@@ -32,6 +32,18 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Fetch onnxruntime GPU dev package (NuGet)
+        shell: bash
+        run: |
+          curl -sSL -o ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.28.0/microsoft.ml.onnxruntime.gpu.windows.1.28.0.nupkg
+          ls -la ort.nupkg
+          python -c "import zipfile; zipfile.ZipFile('ort.nupkg').extractall('ort')"
+          echo "ORT layout:"
+          ls ort/build/native/include/ | head -20
+          ls ort/runtimes/win-x64/native/ | head -20
+          echo "SHERPA_ONNXRUNTIME_INCLUDE_DIR=$PWD/ort/build/native/include" >> $GITHUB_ENV
+          echo "SHERPA_ONNXRUNTIME_LIB_DIR=$PWD/ort/runtimes/win-x64/native" >> $GITHUB_ENV
+
       - name: Build sherpa-onnx core (GPU)
         shell: bash
         run: |
@@ -39,13 +51,14 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
             -DSHERPA_ONNX_ENABLE_GPU=ON \
             -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+            -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
             -DCMAKE_INSTALL_PREFIX=$PWD/install
           cmake --build build --config Release --parallel
           cmake --install build --config Release
-          # cmake 的 install 只复制 ORT 的 DLL，Node addon 链接还需要 onnxruntime.lib
-          ls build/_deps/onnxruntime-src/lib/ || true
-          cp build/_deps/onnxruntime-src/lib/onnxruntime.lib install/lib/
+          # Node addon 链接还需要 onnxruntime.lib（cmake install 只复制 DLL）
+          cp "$SHERPA_ONNXRUNTIME_LIB_DIR/onnxruntime.lib" install/lib/
           echo "SHERPA_ONNX_INSTALL_DIR=$PWD/install" >> $GITHUB_ENV
+          echo "install/lib:"
           ls install/lib/
 
       - name: Build Node addon (cmake-js)
@@ -77,7 +90,7 @@ jobs:
           find sherpa/scripts/node-addon-api -name 'sherpa-onnx*.node' -exec cp {} dist-gpu/ \;
           cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll dist-gpu/
           ls -la dist-gpu
-          # 冒烟测试：addon 能否被 Node 装载（不含 CUDA 运行，仅验证链接完整）
+          # 冒烟测试：addon 能否被 Node 装载（仅验证链接完整，不做 GPU 推理）
           cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll sherpa/scripts/node-addon-api/build/Release/ 2>/dev/null || true
           cd sherpa/scripts/node-addon-api
           node -e "const m=require('./build/Release/sherpa-onnx.node'); console.log('addon loaded:', Object.keys(m).slice(0,8))"
