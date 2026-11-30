@@ -139,6 +139,10 @@ jobs:
           cp build/Release/sherpa-onnx.node "$small/lib/"
           cp lib/*.js "$small/lib/"; cp lib/*.d.ts "$small/lib/" 2>/dev/null || true
           cp package.json "$small/"
+          # 小包也带上内核自身的 DLL（c-api / cxx-api），便于只取 onnxruntime 之外的增量
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/sherpa-onnx-c-api.dll" "$small/"
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/sherpa-onnx-cxx-api.dll" "$small/" 2>/dev/null || true
+          ls -l "$small"
           ls -l "$out" | head -20
           du -sh "$out" "$small"
 
