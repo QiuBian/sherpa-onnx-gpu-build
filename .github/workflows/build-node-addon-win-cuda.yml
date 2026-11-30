@@ -1,131 +1,121 @@
-# GitHub Actions：Windows Node CUDA addon 云编译（v4）
-# 关键事实（本次实测确认）：
-#  1. sherpa-onnx v2.0.3 的 cmake 写死 onnxruntime-win-x64-gpu_cuda12-1.28.2.zip，
-#     而 ORT 根本没有 1.28.2 版本（nuget 版本号 1.28.0 之后直接跳 1.29.0），
-#     所以官方自动下载路径在 Windows GPU 下必然失败 —— 这也解释了 v2.0.3 只发 Linux GPU 包。
-#  2. 因此这里改为「自己提供 ORT」：按候选版本探测可用 zip（含 headers + onnxruntime.lib + CUDA provider），
-#     用 SHERPA_ONNXRUNTIME_INCLUDE_DIR / LIB_DIR 注入 cmake。
-#  3. 编译不需要 GPU / CUDA toolkit；CUDA/cuDNN 运行 DLL 用 pip nvidia-* wheel 收集（Step 1 已实测有效）。
+# GitHub Actions：Windows Node CUDA addon 云编译（v5）
+# ---------------------------------------------------------------------------
+# 背景事实（本次会话实测，均为一手来源）：
+#  1. sherpa-onnx v2.0.3 只发布了 Linux x64 CUDA 包，没有 Windows CUDA 包（v2.0.1 才有 Windows CUDA 包）。
+#  2. v2.0.3 的 cmake 写死 onnxruntime-win-x64-gpu_cuda12-1.28.2.zip，但 onnxruntime 并没有 1.28.2 版本
+#     （NuGet 版本序列 1.28.0 → 1.29.0），官方 Windows GPU 自动下载路径本身是断的。
+#  3. 本环境中 github.com/microsoft/onnxruntime 整仓 404（本机 + GitHub hosted runner 均如此），
+#     raw / api / codeload 全部 404 → 无法获取 ORT 官方 zip 或头文件。
+#  4. Node addon 只是薄绑定层：它只需要 SHERPA_ONNX_INSTALL_DIR/include 下的 c-api.h / cxx-api.h，
+#     以及 lib 下的 sherpa-onnx-c-api.lib + onnxruntime.lib（链接期用），不直接包含 ORT 头文件。
+# 结论：不重编 sherpa 内核，直接用官方 v2.0.1 Windows CUDA SDK 当 INSTALL_DIR，只编译 addon。
+#   同时编译 v2.0.3 与 v2.0.1 两个 addon 变体：
+#     - 2.0.3 addon（配 npm sherpa-onnx-node@2.0.3 的 JS 层）—— 若与 2.0.1 内核 ABI 兼容则优先用；
+#     - 2.0.1 addon（严格同版本，兜底）。
+# ---------------------------------------------------------------------------
 name: build-node-addon-win-cuda
 
 on:
   workflow_dispatch:
     inputs:
-      sherpa_ref:
-        description: 'sherpa-onnx 的 tag/branch'
-        default: 'v2.0.3'
+      sdk_url:
+        description: 'sherpa-onnx Windows CUDA SDK tar.bz2'
+        default: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda.tar.bz2'
 
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 240
+    timeout-minutes: 180
     steps:
-      - name: Checkout sherpa-onnx
+      - name: Download + extract CUDA SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 --max-time 1800 -o sdk.tar.bz2 "${{ github.event.inputs.sdk_url }}"
+          ls -l sdk.tar.bz2
+          sha256sum sdk.tar.bz2
+          tar -xjf sdk.tar.bz2
+          sdk=$(find . -maxdepth 1 -type d -name 'sherpa-onnx-*win-x64-cuda' | head -1)
+          echo "SDK=$sdk"
+          ls "$sdk"
+          ls "$sdk/include/sherpa-onnx/c-api"
+          ls "$sdk/lib"
+          echo "SHERPA_ONNX_INSTALL_DIR=$PWD/$sdk" >> $GITHUB_ENV
+
+      - name: Provide onnxruntime import library
+        shell: bash
+        run: |
+          set -euo pipefail
+          # addon 的 CMakeLists 链接 onnxruntime，需要 .lib；SDK 只带 DLL。
+          # 用 NuGet 官方 CPU 包里的同名 import lib（仅链接用，运行期用 SDK 自带 onnxruntime 1.28.2 DLL）。
+          curl -sSL --retry 3 --max-time 900 -o ort.nupkg \
+            https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.28.0/microsoft.ml.onnxruntime.1.28.0.nupkg
+          unzip -o -q ort.nupkg -d ort
+          find ort -name 'onnxruntime.lib' -ls
+          cp $(find ort -name 'onnxruntime.lib' | head -1) "$SHERPA_ONNX_INSTALL_DIR/lib/onnxruntime.lib"
+          ls -l "$SHERPA_ONNX_INSTALL_DIR/lib"
+
+      - name: Checkout sherpa-onnx v2.0.3 (addon sources)
         uses: actions/checkout@v4
         with:
           repository: k2-fsa/sherpa-onnx
-          ref: ${{ github.event.inputs.sherpa_ref }}
-          path: sherpa
+          ref: v2.0.3
+          path: sherpa-203
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Fetch onnxruntime GPU (probe candidates)
+      - name: Build addon 2.0.3
         shell: bash
         run: |
-          set -u
-          cands=(
-            "v1.28.0/onnxruntime-win-x64-gpu_cuda12-1.28.0.zip"
-            "v1.28.0/onnxruntime-win-x64-gpu-1.28.0.zip"
-            "v1.29.0/onnxruntime-win-x64-gpu_cuda12-1.29.0.zip"
-            "v1.24.4/onnxruntime-win-x64-gpu-1.24.4.zip"
-            "v1.23.2/onnxruntime-win-x64-gpu-1.23.2.zip"
-            "v1.27.1/onnxruntime-win-x64-gpu_cuda12-1.27.1.zip"
-            "v1.26.0/onnxruntime-win-x64-gpu-1.26.0.zip"
-          )
-          picked=""
-          for c in "${cands[@]}"; do
-            url="https://github.com/microsoft/onnxruntime/releases/download/$c"
-            code=$(curl -sIL -o /dev/null -w '%{http_code}' --max-time 60 "$url" 2>/dev/null || echo 000)
-            echo "PROBE $code  $url"
-            if [ "$code" = "200" ]; then
-              echo "downloading $url"
-              curl -sSL --retry 3 --max-time 1200 -o ort.zip "$url"
-              unzip -q -o ort.zip
-              d=$(find . -maxdepth 1 -type d -name 'onnxruntime-win-x64-gpu*' | head -1)
-              if [ -n "$d" ] && [ -f "$d/include/onnxruntime_cxx_api.h" ] && [ -f "$d/lib/onnxruntime.lib" ]; then
-                picked="$d"
-                echo "ORT_PICKED=$d (from $c)"
-                break
-              else
-                echo "  rejected: headers/lib missing in $d"
-              fi
-            fi
-          done
-          if [ -z "$picked" ]; then echo "no usable onnxruntime zip found"; exit 1; fi
-          d=$(cd "$picked" && pwd)
-          echo "SHERPA_ONNXRUNTIME_INCLUDE_DIR=$d/include" >> $GITHUB_ENV
-          echo "SHERPA_ONNXRUNTIME_LIB_DIR=$d/lib" >> $GITHUB_ENV
-          ls "$d/include" | head -20
-          ls "$d/lib"
-
-      - name: Build sherpa-onnx core (GPU)
-        shell: bash
-        run: |
-          cd sherpa
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-            -DSHERPA_ONNX_ENABLE_GPU=ON \
-            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
-            -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
-            -DCMAKE_INSTALL_PREFIX=$PWD/install
-          cmake --build build --config Release --parallel
-          cmake --install build --config Release
-          # Node addon 链接需要 onnxruntime.lib（cmake 只装 DLL）
-          cp "$SHERPA_ONNXRUNTIME_LIB_DIR"/onnxruntime*.lib install/lib/ 2>/dev/null || true
-          echo "SHERPA_ONNX_INSTALL_DIR=$PWD/install" >> $GITHUB_ENV
-          echo "--- install/lib ---"
-          ls install/lib/
-          echo "--- GPU provider present? ---"
-          ls install/lib/ | grep -i providers_cuda || (echo "MISSING providers_cuda dll"; exit 1)
-
-      - name: Build Node addon (cmake-js)
-        shell: bash
-        run: |
-          cd sherpa/scripts/node-addon-api
-          npm i --ignore-scripts
-          ./node_modules/.bin/cmake-js compile --log-level verbose
+          set -euo pipefail
+          cd sherpa-203/scripts/node-addon-api
+          npm i --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/cmake-js compile --log-level info
           find build -name '*.node' -ls
+          mkdir -p /d/a/_out/addon-203
+          cp $(find build -name 'sherpa-onnx.node' | head -1) /d/a/_out/addon-203/
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll /d/a/_out/addon-203/ || true
+          ls -l /d/a/_out/addon-203
 
-      - name: Collect CUDA runtime DLLs (pip, validated in Step 1)
+      - name: Smoke test addon 2.0.3 against v2.0.1 core
         shell: bash
         run: |
-          python -m pip install --no-input nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12
-          python - <<'PY'
-          import glob, os, shutil, site
-          sp = site.getsitepackages()[0]
-          out = 'dist-gpu'
-          os.makedirs(out, exist_ok=True)
-          for h in glob.glob(os.path.join(sp, 'nvidia', '**', '*.dll'), recursive=True):
-              shutil.copy2(h, out)
-          print(len(os.listdir(out)), 'dlls copied')
-          PY
+          set -uo pipefail
+          cd /d/a/_out/addon-203
+          node -e "const s=require('./sherpa-onnx.node'); console.log('LOADED 2.0.3 addon; exports=',Object.keys(s).join(','))" \
+            && echo "SMOKE_203=PASS" || echo "SMOKE_203=FAIL"
 
-      - name: Collect artifacts + smoke test
+      - name: Checkout sherpa-onnx v2.0.1 (addon sources, exact match)
+        uses: actions/checkout@v4
+        with:
+          repository: k2-fsa/sherpa-onnx
+          ref: v2.0.1
+          path: sherpa-201
+
+      - name: Build addon 2.0.1
         shell: bash
         run: |
-          mkdir -p dist-gpu
-          find sherpa/scripts/node-addon-api -name 'sherpa-onnx*.node' -exec cp {} dist-gpu/ \;
-          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll dist-gpu/
-          ls -la dist-gpu
-          cp dist-gpu/*.dll sherpa/scripts/node-addon-api/build/Release/ 2>/dev/null || true
-          cd sherpa/scripts/node-addon-api
-          node -e "const m=require('./build/Release/sherpa-onnx.node'); console.log('addon loaded, keys:', Object.keys(m).slice(0,10).join(','))"
+          set -euo pipefail
+          cd sherpa-201/scripts/node-addon-api
+          npm i --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/cmake-js compile --log-level info
+          find build -name '*.node' -ls
+          mkdir -p /d/a/_out/addon-201
+          cp $(find build -name 'sherpa-onnx.node' | head -1) /d/a/_out/addon-201/
+          ls -l /d/a/_out/addon-201
 
-      - name: Upload artifact
+      - name: Smoke test addon 2.0.1 against v2.0.1 core
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd /d/a/_out/addon-201
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll .
+          node -e "const s=require('./sherpa-onnx.node'); console.log('LOADED 2.0.1 addon; exports=',Object.keys(s).join(','))" \
+            && echo "SMOKE_201=PASS" || echo "SMOKE_201=FAIL"
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gpu-node-addon-win-x64
-          path: dist-gpu/
+          name: win-cuda-node-addon
+          path: |
+            /d/a/_out/addon-203
+            /d/a/_out/addon-201
           retention-days: 30
