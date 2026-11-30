@@ -75,7 +75,10 @@ jobs:
           cp lib/*.d.ts "$out/lib/" 2>/dev/null || true
           cp package.json "$out/"
           cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll "$out/"
-          ls -l "$out"
+          # lib/addon.js 的查找顺序里 ./sherpa-onnx.node 是相对 lib/ 解析的，DLL 也要与之一同可见
+          cp build/Release/sherpa-onnx.node "$out/lib/"
+          cp "$SHERPA_ONNX_INSTALL_DIR/lib/"*.dll "$out/lib/"
+          ls -l "$out" "$out/lib" | head -40
 
       - name: Smoke test (load all exports, print versions)
         shell: bash
@@ -100,9 +103,10 @@ jobs:
           curl -sSL --retry 2 -o amy.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
           tar -xjf amy.tar.bz2
           cd _out/win-cuda-node-addon
-          cat > /d/a/tts-test.js <<'JS'
+          export PATH="$PWD:$PWD/lib:$PATH"
+          cat > tts-test.js <<'JS'
           const sherpa = require('./lib/sherpa-onnx.js');
-          const dir = '/d/a/vits-piper-en_US-amy-low';
+          const dir = 'D:/a/vits-piper-en_US-amy-low';
           const config = {
             model: {
               vits: { model: dir + '/en_US-amy-low.onnx', tokens: dir + '/tokens.txt', dataDir: dir + '/espeak-ng-data' },
@@ -116,10 +120,10 @@ jobs:
           console.log('sampleRate', tts.sampleRate, 'numSpeakers', tts.numSpeakers);
           const audio = tts.generate({ text: 'Hello from cloud built addon.', sid: 0, speed: 1.0 });
           console.log('samples', audio.samples.length);
-          sherpa.writeWave('/d/a/tts-ci.wav', { samples: audio.samples, sampleRate: audio.sampleRate });
+          sherpa.writeWave('D:/a/tts-ci.wav', { samples: audio.samples, sampleRate: audio.sampleRate });
           console.log('OK');
           JS
-          node /d/a/tts-test.js
+          node tts-test.js
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
